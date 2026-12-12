@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(PocketTTSSAPI VERSION 1.3.0 LANGUAGES C CXX)
+project(PocketTTSSAPI VERSION 1.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -87,6 +87,7 @@ target_compile_definitions(PocketTTSSAPI PRIVATE
     NOMINMAX
     UNICODE
     _UNICODE
+    POCKETTTS_VERSION="${PROJECT_VERSION}"
 )
 
 set(ALL_TARGETS sonic host_client PocketTTSSAPI)

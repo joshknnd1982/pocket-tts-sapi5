@@ -71,7 +71,7 @@ PORT_FILE = _local_dir() / "host.port"
 LOG_FILE = _local_dir() / "host.log"
 
 # Kept in step with CMakeLists.txt and installer/pockettts.iss.
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 # How a voice's embedding is made from its audio sample. 1: pocket-tts 3.0.2.
 # 2: pocket-tts 4.x, which ends the sample on a short pause first, so the
@@ -215,6 +215,28 @@ class SpeedTracker:
 
 
 SPEED = SpeedTracker()
+
+
+# ---------------------------------------------------------------------------
+# Start-up
+# ---------------------------------------------------------------------------
+#
+# A cold start spends half a minute or more importing torch and loading the
+# model, longer on a slow PC or straight after Windows starts. The host used
+# to listen from the start but answer nothing until the model was in, so a
+# client could not tell it from a stranger on the port: it gave up on it,
+# started another host, and spoke nothing in the meantime (issue #5: Windows
+# Narrator, which starts the engine itself, stayed silent). The host now
+# answers PING from the moment it listens, with a flag that says whether the
+# engine is ready; a client waits for it, and can give up waiting the moment
+# the application cancels. Every other command waits for the engine.
+
+ENGINE_READY = threading.Event()
+STARTED_AT = time.monotonic()
+
+
+def _pong_payload() -> bytes:
+    return SPEED.packed() + (b"\x01" if ENGINE_READY.is_set() else b"\x00")
 
 
 # ---------------------------------------------------------------------------
@@ -2012,8 +2034,12 @@ class Connection:
                 pass
 
     def dispatch(self, cmd, payload):
+        # SPEAK waits for the engine in its own thread, so that a STOP sent
+        # meanwhile is still read.
+        if cmd not in (CMD_PING, CMD_STOP, CMD_SPEAK, CMD_SHUTDOWN):
+            ENGINE_READY.wait()
         if cmd == CMD_PING:
-            self.send(RESP_PONG, SPEED.packed())
+            self.send(RESP_PONG, _pong_payload())
         elif cmd == CMD_STOP:
             logger.debug("STOP received from %s", self.addr)
             self.cancel.set()
@@ -2077,6 +2103,12 @@ class Connection:
 
         def work():
             try:
+                # Clients from 1.3.1 only speak to a ready engine; older ones
+                # may get here while it is still loading.
+                while not ENGINE_READY.wait(0.1):
+                    if cancel.is_set():
+                        self.send(RESP_AUDIO_END, SPEED.packed())
+                        return
                 ENGINE.speak(voice, text, cancel,
                              lambda pcm: self.send(RESP_AUDIO, pcm), spell)
                 self.send(RESP_AUDIO_END, SPEED.packed())
@@ -2359,6 +2391,7 @@ class Server:
         self.shutdown_requested = threading.Event()
         self.listener = None
         self.port = None
+        self.other_host_port = None   # set when another host owns a port
 
     def bind(self):
         for port in PORTS:
@@ -2369,6 +2402,11 @@ class Server:
                 sock.listen(8)
             except OSError:
                 sock.close()
+                # Two hosts started within a second of each other both pass
+                # the check in main(); the one that loses the port gives way.
+                if _host_answers(port):
+                    self.other_host_port = port
+                    return False
                 continue
             self.listener = sock
             self.port = port
@@ -2396,6 +2434,21 @@ class Server:
             pass
 
 
+def _host_answers(port: int) -> bool:
+    """A Pocket TTS host is listening on `port` and answers PING."""
+    try:
+        # Nothing listening fails slowly on Windows (it retries the
+        # connection), but a listener on the loopback answers at once.
+        with socket.create_connection(("127.0.0.1", port), timeout=0.1) as s:
+            s.settimeout(2.0)
+            s.sendall(struct.pack("<II", CMD_PING, 0))
+            header = _recv_exact(s, 8)
+            resp, _ = struct.unpack("<II", header)
+            return resp == RESP_PONG
+    except (OSError, ConnectionError, struct.error):
+        return False
+
+
 def _already_running() -> bool:
     """Another host instance owns one of our ports and answers PING."""
     candidates = []
@@ -2404,17 +2457,7 @@ def _already_running() -> bool:
     except (OSError, ValueError):
         pass
     candidates.extend(p for p in PORTS if p not in candidates)
-    for port in candidates:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.3) as s:
-                s.sendall(struct.pack("<II", CMD_PING, 0))
-                header = _recv_exact(s, 8)
-                resp, _ = struct.unpack("<II", header)
-                if resp == RESP_PONG:
-                    return True
-        except OSError:
-            continue
-    return False
+    return any(_host_answers(port) for port in candidates)
 
 
 # ---------------------------------------------------------------------------
@@ -2505,6 +2548,10 @@ def main():
 
     server = Server()
     if not server.bind():
+        if server.other_host_port:
+            logger.info("another host instance is already running (port %d); "
+                        "exiting", server.other_host_port)
+            return 0
         logger.error("all ports busy but no host answered PING; exiting")
         return 1
 
@@ -2515,14 +2562,26 @@ def main():
         pass
     _opt_out_of_background_throttling()
 
+    # Clients are answered while the engine loads (see Start-up). The model
+    # loads on the main thread, as it always has; the listener does not
+    # need it.
+    serving = threading.Thread(target=server.serve, name="listener",
+                               daemon=True)
+    serving.start()
+
     try:
         for config in catalog.rewrite_data_dir(MODELS_DIR, DATA_DIR):
             logger.info("pointed %s at %s", config, DATA_DIR)
     except OSError:
         logger.warning("could not rewrite the model configs", exc_info=True)
-    ENGINE.load()
+    try:
+        ENGINE.load()
+    finally:
+        ENGINE_READY.set()
+    logger.info("engine ready %.1fs after the host started",
+                time.monotonic() - STARTED_AT)
     threading.Thread(target=ENGINE.after_load, daemon=True).start()
-    server.serve()
+    serving.join()
     return 0
 
 

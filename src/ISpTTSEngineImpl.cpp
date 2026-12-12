@@ -170,6 +170,70 @@ bool same_prosody(const SPVTEXTFRAG* a, const SPVTEXTFRAG* b)
         && a->State.pPhoneIds == nullptr && b->State.pPhoneIds == nullptr;
 }
 
+// While the engine host starts, which takes half a minute or more when it
+// was not already running, the application may cancel the speech: a screen
+// reader does so on every key press. The wait ends then, so the next request
+// is not held up behind it and the cancelled text is never read out late.
+bool wait_abort(void* user)
+{
+    auto* ctx = static_cast<SpeakContext*>(user);
+    return ctx && ctx->caller &&
+           (ctx->caller->GetActions() & (SPVES_ABORT | SPVES_SKIP)) != 0;
+}
+
+// One line per process about where the engine is running, for bug reports:
+// Windows Narrator, for one, runs at a higher integrity level than other
+// programs, and an app sandbox cannot reach the engine host at all.
+void log_process_context()
+{
+    static volatile LONG logged = 0;
+    if (InterlockedExchange(&logged, 1) != 0) {
+        return;
+    }
+
+    DWORD build = 0;
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+            GetProcAddress(ntdll, "RtlGetVersion"));
+        OSVERSIONINFOW vi = {sizeof(vi)};
+        if (rtl_get_version && rtl_get_version(&vi) == 0) {
+            build = vi.dwBuildNumber;
+        }
+    }
+
+    DWORD integrity = 0;
+    DWORD ui_access = 0;
+    DWORD app_container = 0;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD size = 0;
+        GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &size);
+        std::vector<BYTE> buf(size ? size : 1);
+        if (size && GetTokenInformation(token, TokenIntegrityLevel, buf.data(), size, &size)) {
+            const auto* label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+            const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+            if (count > 0) {
+                integrity = *GetSidSubAuthority(label->Label.Sid, count - 1);
+            }
+        }
+        GetTokenInformation(token, TokenUIAccess, &ui_access, sizeof(ui_access), &size);
+        GetTokenInformation(token, TokenIsAppContainer, &app_container,
+                            sizeof(app_container), &size);
+        CloseHandle(token);
+    }
+
+    DEBUG_LOG("Pocket TTS SAPI5 %s, %s, Windows build %lu; this process: "
+              "integrity 0x%lX, UI access %s, app sandbox %s",
+              POCKETTTS_VERSION, sizeof(void*) == 8 ? "64-bit" : "32-bit", build,
+              integrity, ui_access ? "yes" : "no", app_container ? "yes" : "no");
+    if (app_container) {
+        DEBUG_LOG("This program runs in an app sandbox (AppContainer), which "
+                  "may keep it from reaching the Pocket TTS engine host on "
+                  "127.0.0.1.");
+    }
+}
+
 bool speak_callback(const char* data, uint32_t size, void* user)
 {
     auto* ctx = static_cast<SpeakContext*>(user);
@@ -235,6 +299,7 @@ ISpTTSEngineImpl::~ISpTTSEngineImpl() = default;
 
 STDMETHODIMP ISpTTSEngineImpl::SetObjectToken(ISpObjectToken* pToken)
 {
+    log_process_context();
     DEBUG_LOG("=== SetObjectToken ===");
     if (!pToken) {
         return E_INVALIDARG;
@@ -379,6 +444,10 @@ STDMETHODIMP ISpTTSEngineImpl::Speak(
             // Only fragments that are actually speech may reach the model;
             // bookmarks and silence would otherwise be read aloud.
             if (frag->State.eAction == SPVA_Bookmark) {
+                DEBUG_LOG("bookmark \"%S\"",
+                          frag->pTextStart ? std::wstring(frag->pTextStart,
+                                                          frag->ulTextLen).c_str()
+                                           : L"");
                 if (frag->ulTextLen > 0 && frag->pTextStart) {
                     std::wstring bookmark_text(frag->pTextStart, frag->ulTextLen);
                     long bookmark_id = 0;
@@ -406,6 +475,7 @@ STDMETHODIMP ISpTTSEngineImpl::Speak(
 
             if (frag->State.eAction == SPVA_Silence) {
                 const ULONG ms = frag->State.SilenceMSecs;
+                DEBUG_LOG("silence %lu ms", ms);
                 if (ms > 0 && ms <= 60000) {
                     std::vector<int16_t> silence(
                         static_cast<size_t>(POCKETTTS_SAMPLE_RATE) * ms / 1000, 0);
@@ -520,8 +590,18 @@ STDMETHODIMP ISpTTSEngineImpl::Speak(
                       "text \"%s\"", static_cast<unsigned>(run.size()),
                       ctx.speed, ctx.pitch, volume, text.c_str());
 
-            g_hostClient->speak(voice_name_utf8_, text, speak_callback, &ctx,
-                                spell);
+            if (!g_hostClient->speak(voice_name_utf8_, text, speak_callback, &ctx,
+                                     spell, wait_abort)) {
+                const auto wait = g_hostClient->lastWaitResult();
+                if (wait == HostClient::WaitResult::Unreachable ||
+                    wait == HostClient::WaitResult::TimedOut) {
+                    // Every fragment would wait in vain the same way.
+                    DEBUG_LOG("Speak: the Pocket TTS engine is not available, so "
+                              "this request is not spoken");
+                    break;
+                }
+                // Abandoned: the next turn of the loop sees the abort or skip.
+            }
 
             if (ctx.aborted) {
                 break;

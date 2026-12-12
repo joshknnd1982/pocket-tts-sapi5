@@ -163,6 +163,10 @@ Windows plays each piece of audio the moment the engine hands it over, so a PC t
 
 A machine slower than about 0.5x realtime cannot read long passages without gaps whatever the engine does; `host.log` records the measured figure on every utterance.
 
+### When the engine is not running yet
+
+The installer starts the engine at sign-in (an option, on by default), so it is ready before any program speaks. When it is not running, the first program that speaks starts it, and loading the AI model takes from a few seconds to a minute or more. The engine answers on its port as soon as it starts and reports when the model is ready; the voice waits for that, a screen reader's interruption ends the wait at once, and only one engine is ever started however many programs speak at once (issue #5). The voice's log in `%LOCALAPPDATA%\PocketTTS\logs\` (for Narrator, `Narrator.exe-x64.log`) records each step: the launch, the connection, and `engine ready after N ms`.
+
 ### How numbers are spoken
 
 The Pocket TTS model has no vocabulary entry for a number: it receives "224" as three unrelated tokens, "2", "2" and "4", and has to guess what to say. It guesses badly. It reads the digits one at a time ("224" comes out as a quick "two two four"), and a repeated or neighbouring digit is sometimes merged or dropped: "224" was heard as "24" (issue #2), and in testing "707" as "seventy seven" and "999" as "ninety nine". Words are something the model knows well, so the engine host writes every number out in words before the text reaches the model (`host\pockettts_text.py`; English models only, since the words are English):

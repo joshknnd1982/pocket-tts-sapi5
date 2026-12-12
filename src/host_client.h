@@ -53,6 +53,17 @@ public:
     using AudioCallback = bool(*)(const char* pcm, uint32_t size, void* user);
     // Progress text for long operations (clone, model update, export, import).
     using ProgressCallback = void(*)(const std::wstring& message, void* user);
+    // Asked while waiting for the engine to start; true gives up waiting
+    // (the application has cancelled the speech).
+    using WaitAbortCallback = bool(*)(void* user);
+
+    // How the last wait for the engine ended.
+    enum class WaitResult {
+        Ready,        // connected to a host whose engine is loaded
+        Abandoned,    // the WaitAbortCallback gave up
+        TimedOut,     // a host is starting but was not ready in time
+        Unreachable,  // no host answers and none could be started
+    };
 
     HostClient();
     ~HostClient();
@@ -64,6 +75,7 @@ public:
     // `timeoutMs` while a cold host loads the model.
     bool connect(DWORD timeoutMs = 90000);
     bool isConnected() const { return sock_ != INVALID_SOCKET; }
+    WaitResult lastWaitResult() const { return lastWait_; }
 
     // How much audio the host machine generates per second of work, as
     // last reported by the host: above 1.0 is faster than realtime,
@@ -71,9 +83,11 @@ public:
     float speedFactor() const { return speedFactor_; }
 
     // `spell` asks the host to name each character instead of reading the
-    // text as words.
+    // text as words. While the engine is starting, `waitAbort` (if given)
+    // is asked with `user` every quarter of a second whether to give up.
     bool speak(const std::string& voiceUtf8, const std::string& textUtf8,
-               AudioCallback callback, void* user, bool spell = false);
+               AudioCallback callback, void* user, bool spell = false,
+               WaitAbortCallback waitAbort = nullptr);
 
     bool listVoices(std::vector<HostVoice>& out, std::wstring& error);
     // An empty `modelId` means the standard English model.
@@ -120,10 +134,13 @@ public:
     void disconnect();
 
 private:
-    bool ensureConnected(DWORD timeoutMs);
+    bool ensureConnected(DWORD timeoutMs, WaitAbortCallback abort = nullptr,
+                         void* abortUser = nullptr);
     bool tryConnectOnce();
     bool tryPort(unsigned short port);
+    bool ping();
     bool launchHost();
+    bool hostStarting();
     bool sendFrame(uint32_t type, const void* data, uint32_t size);
     bool readFrame(uint32_t& type, std::vector<char>& payload);
     // Drains RESP_PROGRESS frames until the operation ends; on success the
@@ -138,4 +155,8 @@ private:
     CRITICAL_SECTION cs_;
     bool wsaReady_;
     volatile float speedFactor_;
+    bool hostReady_;            // the connected host has its engine loaded
+    HANDLE launchedHost_;       // the host process this client started
+    ULONGLONG lastLaunchTick_;  // when it was started, 0 if never
+    WaitResult lastWait_;
 };

@@ -112,15 +112,26 @@ HostClient::HostClient()
     : sock_(INVALID_SOCKET)
     , wsaReady_(false)
     , speedFactor_(POCKETTTS_SPEED_UNKNOWN)
+    , hostReady_(false)
+    , launchedHost_(nullptr)
+    , lastLaunchTick_(0)
+    , lastWait_(WaitResult::Unreachable)
 {
     InitializeCriticalSection(&cs_);
     WSADATA wsa;
-    wsaReady_ = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    const int err = WSAStartup(MAKEWORD(2, 2), &wsa);
+    wsaReady_ = (err == 0);
+    if (!wsaReady_) {
+        DEBUG_LOG("host_client: WSAStartup failed, error %d", err);
+    }
 }
 
 HostClient::~HostClient()
 {
     disconnect();
+    if (launchedHost_) {
+        CloseHandle(launchedHost_);  // the host keeps running
+    }
     if (wsaReady_) {
         WSACleanup();
     }
@@ -133,6 +144,7 @@ void HostClient::disconnect()
         closesocket(sock_);
         sock_ = INVALID_SOCKET;
     }
+    hostReady_ = false;
 }
 
 // PONG and AUDIO_END carry the host's measured generation speed. Hosts
@@ -159,12 +171,26 @@ void HostClient::setRecvTimeout(DWORD ms)
 
 bool HostClient::tryPort(unsigned short port)
 {
+    // Errors other than "nobody is listening" mean this process may not
+    // reach the loopback at all (an app sandbox, a firewall product): worth
+    // a line in the log, but not on every attempt.
+    static volatile LONG errors_logged = 0;
+    const auto log_error = [](const char* what, unsigned short p, int err) {
+        if (InterlockedIncrement(&errors_logged) <= 10) {
+            DEBUG_LOG("host_client: %s (port %u) failed, error %d", what, p, err);
+        }
+    };
+
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
+        log_error("socket()", port, WSAGetLastError());
         return false;
     }
 
-    // Non-blocking connect with a short deadline so scanning is fast.
+    // Non-blocking connect with a short deadline so scanning is fast. A
+    // listener on the loopback accepts at once, even while the host is
+    // busy; a port nobody listens on is only refused after Windows has
+    // retried for a second or so, which is not worth waiting for.
     u_long nonblocking = 1;
     ioctlsocket(s, FIONBIO, &nonblocking);
 
@@ -172,12 +198,19 @@ bool HostClient::tryPort(unsigned short port)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        const int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) {
+            log_error("connect", port, err);
+            closesocket(s);
+            return false;
+        }
+    }
 
     fd_set write_set;
     FD_ZERO(&write_set);
     FD_SET(s, &write_set);
-    timeval tv = {0, 300000};  // 300 ms
+    timeval tv = {0, 100000};  // 100 ms
     if (select(0, nullptr, &write_set, nullptr, &tv) != 1) {
         closesocket(s);
         return false;
@@ -185,7 +218,6 @@ bool HostClient::tryPort(unsigned short port)
 
     u_long blocking = 0;
     ioctlsocket(s, FIONBIO, &blocking);
-    DEBUG_LOG("host_client: connected to 127.0.0.1:%u", port);
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
                reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -194,18 +226,30 @@ bool HostClient::tryPort(unsigned short port)
     setRecvTimeout(5000);
 
     // Verify it is actually our host.
-    if (!sendFrame(CMD_PING, nullptr, 0)) {
+    if (!ping()) {
+        DEBUG_LOG("host_client: port %u did not answer PING; not our host", port);
         disconnect();
+        return false;
+    }
+    DEBUG_LOG("host_client: connected to 127.0.0.1:%u (engine %s)", port,
+              hostReady_ ? "ready" : "still loading");
+    return true;
+}
+
+// Hosts from 1.3.1 answer PING while the engine is still loading and say
+// whether it is ready; older hosts only answer once it is.
+bool HostClient::ping()
+{
+    if (!sendFrame(CMD_PING, nullptr, 0)) {
         return false;
     }
     uint32_t type = 0;
     std::vector<char> payload;
     if (!readFrame(type, payload) || type != RESP_PONG) {
-        DEBUG_LOG("host_client: port %u did not answer PING; not our host", port);
-        disconnect();
         return false;
     }
     noteSpeedFactor(payload);
+    hostReady_ = payload.size() < 5 || payload[4] != 0;
     return true;
 }
 
@@ -256,7 +300,11 @@ bool HostClient::launchHost()
                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
         if (launched) {
             CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+            if (launchedHost_) {
+                CloseHandle(launchedHost_);
+            }
+            launchedHost_ = pi.hProcess;   // to know whether it is still starting
+            lastLaunchTick_ = GetTickCount64();
         } else {
             DEBUG_LOG("host_client: CreateProcess failed, error %lu", GetLastError());
         }
@@ -269,27 +317,95 @@ bool HostClient::launchHost()
     return launched;
 }
 
-bool HostClient::ensureConnected(DWORD timeoutMs)
+// True while the host this client launched is still running. It listens
+// within a second or two of starting, so until it does, or exits, another
+// one must not be launched.
+bool HostClient::hostStarting()
 {
-    if (sock_ != INVALID_SOCKET) {
-        return true;
-    }
-    if (tryConnectOnce()) {
-        return true;
-    }
-    if (!launchHost()) {
+    if (!launchedHost_) {
         return false;
     }
-    // A cold host imports torch and loads the model; poll until it answers.
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    while (GetTickCount64() < deadline) {
-        Sleep(300);
-        if (tryConnectOnce()) {
+    if (WaitForSingleObject(launchedHost_, 0) == WAIT_TIMEOUT) {
+        return true;
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(launchedHost_, &code);
+    DEBUG_LOG("host_client: the host it launched has exited (code %lu)", code);
+    CloseHandle(launchedHost_);
+    launchedHost_ = nullptr;
+    return false;
+}
+
+// Connects to a host whose engine is ready, launching one if none is
+// running. A cold start spends half a minute or more importing torch and
+// loading the model; the host answers PING meanwhile, so this waits for it
+// rather than giving up on it and launching another, and `abort` can end
+// the wait when the application cancels the speech.
+bool HostClient::ensureConnected(DWORD timeoutMs, WaitAbortCallback abort,
+                                 void* abortUser)
+{
+    if (sock_ != INVALID_SOCKET && hostReady_) {
+        lastWait_ = WaitResult::Ready;
+        return true;
+    }
+
+    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG deadline = start + timeoutMs;
+    bool waiting = false;
+    for (;;) {
+        if (sock_ != INVALID_SOCKET && !hostReady_ && !ping()) {
+            DEBUG_LOG("host_client: lost the host while it was starting");
+            disconnect();
+        }
+        if (sock_ == INVALID_SOCKET) {
+            tryConnectOnce();
+        }
+        if (sock_ != INVALID_SOCKET && hostReady_) {
+            if (waiting) {
+                DEBUG_LOG("host_client: engine ready after %llu ms",
+                          GetTickCount64() - start);
+            }
+            lastWait_ = WaitResult::Ready;
             return true;
         }
+
+        if (sock_ == INVALID_SOCKET && !hostStarting()) {
+            // A host that exits at once (a broken install) is not launched
+            // over and over: once in ten seconds at most.
+            const bool may_launch = lastLaunchTick_ == 0 ||
+                                    GetTickCount64() - lastLaunchTick_ > 10000;
+            if (!may_launch || !launchHost()) {
+                DEBUG_LOG("host_client: no engine host answers, and %s",
+                          may_launch ? "none could be started"
+                                     : "the one just started has exited");
+                lastWait_ = WaitResult::Unreachable;
+                return false;
+            }
+            if (sock_ != INVALID_SOCKET && hostReady_) {
+                continue;  // another process started one meanwhile
+            }
+        }
+
+        if (!waiting) {
+            DEBUG_LOG("host_client: waiting for the engine host to %s",
+                      sock_ != INVALID_SOCKET ? "finish loading" : "start");
+            waiting = true;
+        }
+        if (GetTickCount64() >= deadline) {
+            DEBUG_LOG("host_client: the engine was not ready within %lu ms",
+                      timeoutMs);
+            lastWait_ = WaitResult::TimedOut;
+            return false;
+        }
+        if (abort && abort(abortUser)) {
+            DEBUG_LOG("host_client: stopped waiting for the engine after %llu ms: "
+                      "the application cancelled the speech",
+                      GetTickCount64() - start);
+            lastWait_ = WaitResult::Abandoned;
+            return false;
+        }
+        Sleep(250);
     }
-    DEBUG_LOG("host_client: host did not come up within %lu ms", timeoutMs);
-    return false;
 }
 
 bool HostClient::connect(DWORD timeoutMs)
@@ -376,11 +492,12 @@ void append_u32_string(std::vector<char>& out, const std::string& s)
 }  // namespace
 
 bool HostClient::speak(const std::string& voiceUtf8, const std::string& textUtf8,
-                       AudioCallback callback, void* user, bool spell)
+                       AudioCallback callback, void* user, bool spell,
+                       WaitAbortCallback waitAbort)
 {
     CsLock lock(&cs_);
 
-    if (!ensureConnected(90000)) {
+    if (!ensureConnected(120000, waitAbort, user)) {
         return false;
     }
 

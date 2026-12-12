@@ -50,7 +50,10 @@ enum HostResponse : uint32_t {
     RESP_AUDIO = 2,       // payload: raw PCM, 16-bit mono 24000 Hz
     RESP_AUDIO_END = 3,   // <f32 speed_factor> (see below; absent on old hosts)
     RESP_VOICES = 4,      // <u32 count>{<u16+name><u8 female><u32 lcid><u8 published><u8 has_src>[<u16+model_id>]}
-    RESP_PONG = 5,        // <f32 speed_factor> (absent on old hosts)
+    // <f32 speed_factor>[<u8 engine_ready>]. Hosts from 1.3.1 answer while
+    // the engine is still loading, with engine_ready 0; older hosts send no
+    // flag (and before 1.1.1 no speed) and only answer once it is ready.
+    RESP_PONG = 5,
     RESP_PROGRESS = 6,    // payload: utf8 message
     RESP_INFO = 7,        // payload: utf8 message
     RESP_PACKAGE = 8,     // <u16+summary><u32 count>{<u16+name><u8 female><u8 has_src><u8 status>}

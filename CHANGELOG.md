@@ -6,6 +6,29 @@ Everything a user can notice, newest version first. Each item says how to try it
 
 **Your files.** Voices, AI models and engine options live in `C:\ProgramData\PocketTTS\`. Installing a new version keeps your voices.
 
+## 1.3.1 (2026-12-11, release)
+
+Windows Narrator speaks with Pocket TTS voices when the engine has not started yet (issue #5).
+
+### Fixed: silence while the engine starts
+
+When the engine is not running (the installer's "start the engine at sign-in" option was off, or the engine was closed), the first program that speaks starts it, and loading the AI model takes from a few seconds to a minute or more on a slower computer. Until now the engine gave no answer at all while it loaded. The voice took that for a different program on the same port: it kept reconnecting, could start a second copy of the engine, gave up after 90 seconds, and returned no sound and no error. A screen reader could not interrupt that wait either. Narrator, which re-sends speech at every key press, was hit hardest: with 1.3.0 on the test machine it was silent for 36 seconds after it was turned on, and on a slower computer that can be the whole session.
+
+Now:
+
+- The engine answers as soon as it starts and says whether its model is loaded. The voice waits for it and logs how long it took (`engine ready after N ms`).
+- A screen reader's interruption ends the wait at once, so speech requested while the engine loads does not pile up; the newest request is spoken as soon as the engine is ready.
+- Only one engine starts, however many programs speak at the same moment.
+- When the engine cannot start at all, the voice returns straight away and its log says so (`the Pocket TTS engine is not available`), instead of waiting 90 seconds.
+
+- How to test: end `PocketTTSHost.exe` in Task Manager, choose a Pocket TTS voice in Narrator (Ctrl+Win+N, "Choose a voice"), turn Narrator on with Ctrl+Win+Enter and arrow around. Speech starts as soon as the model has loaded; `%LOCALAPPDATA%\PocketTTS\host.log` says how long that took ("engine ready N s after the host started").
+- Tell us: if Narrator stays silent, attach `%LOCALAPPDATA%\PocketTTS\logs\Narrator.exe-x64.log` and `%LOCALAPPDATA%\PocketTTS\host.log` to issue #5.
+
+### Other changes
+
+- Each program's voice log now begins with the Pocket TTS version, the Windows build, and the program's integrity level, UI access and sandbox, which tells us how a screen reader runs the voice.
+- Keeping "Start the Pocket TTS engine automatically at sign-in" ticked in the installer remains the way to have speech from the first key press.
+
 ## 1.3.0 (2026-11-07, release)
 
 Kyutai's Pocket TTS 4.0 engine, its new AI models, and a choice of model for every voice.
