@@ -6,6 +6,19 @@ Everything a user can notice, newest version first. Each item says how to try it
 
 **Your files.** Voices, AI models and engine options live in `C:\ProgramData\PocketTTS\`. Installing a new version keeps your voices.
 
+## 1.3.2 (2026-12-25, release)
+
+The engine no longer piles up threads and memory the longer it is used (issue #6).
+
+### Fixed: threads and memory left behind by every utterance
+
+On some computers `PocketTTSHost.exe` gained threads each time it spoke and never let them go: 48 grew to 164 in the report, on an Intel Core i5-4460. The engine ran the AI model on three new threads for every utterance. The maths library underneath starts a set of helper threads, one per processor core less one, for a thread that needs them, and on Windows those helpers stay when that thread ends. On a four-core computer that is up to nine threads per utterance. Which computers were hit depends on the processor. The library's working memory was left behind the same way, 4 to 8 MB per utterance on the test computer, and that did not need an affected processor.
+
+Now the model runs on four permanent threads that are used again for every utterance, for cloning, and for importing voices, and none of them starts helpers. Speech is the same, sample for sample, and just as fast.
+
+- How to test: in Task Manager, Details, right-click a column heading, Select columns, tick Threads, and find `PocketTTSHost.exe`. Let any program speak for a while. The number settles after the first few utterances and stays there; it goes up by one for each program that has a Pocket TTS voice open, and by one or two while speaking.
+- Tell us: if the number still climbs, say so in issue #6 with your processor's name and `%LOCALAPPDATA%\PocketTTS\host.log`.
+
 ## 1.3.1 (2026-12-11, release)
 
 Windows Narrator speaks with Pocket TTS voices when the engine has not started yet (issue #5).

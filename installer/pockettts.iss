@@ -8,7 +8,7 @@
 ;                                           (installer\prepare_voices.py)
 
 #define MyAppName "Pocket TTS SAPI5"
-#define MyAppVersion "1.3.1"
+#define MyAppVersion "1.3.2"
 #define MyAppPublisher "Josh Kennedy"
 
 [Setup]
@@ -43,6 +43,7 @@ Source: "..\output\PocketTTSVoiceManager.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "..\host\pockettts_host.py"; DestDir: "{app}\host"; Flags: ignoreversion
 Source: "..\host\pockettts_text.py"; DestDir: "{app}\host"; Flags: ignoreversion
 Source: "..\host\pockettts_models.py"; DestDir: "{app}\host"; Flags: ignoreversion
+Source: "..\host\pockettts_workers.py"; DestDir: "{app}\host"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs
 ; AI models: the standard English model and the fast 7M one (large).

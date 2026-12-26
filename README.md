@@ -153,6 +153,10 @@ SAPI application (32- or 64-bit)
 
 Voices live in `voices.ini`, each with the id of the model it was made with and the SHA-256 of that model's weights; the host loads a model when a voice first needs it and keeps up to three in memory (`host\pockettts_models.py` lists the models it knows). The engine's generation loop is a cancellable copy of Pocket TTS 4.0's, so a screen reader's interruption stops speech within a frame. The enumerator DLL reads `voices.ini` directly, so publishing or removing a voice takes effect immediately with no registry changes. Exporting and importing `.pttsvoices` packages happens in the host process too, since it is the component that owns the voice store and the model needed to rebuild an imported voice. Rate, pitch, and volume are applied on the client side with sonic, so the model always speaks at its natural pace and rate changes are instant.
 
+### Threads
+
+The host runs the model on four permanent threads (`host\pockettts_workers.py`): one that prepares each request, one that generates, one that decodes to audio, and one for loading models and embedding voices. torch's OpenMP runtime keeps a team of worker threads for every thread that uses it and, on Windows, does not end them with that thread, so running the model on a new thread per utterance left up to nine threads behind each time on a four-core PC (issue #6). Every other thread in the host only waits and moves bytes: a program that has a Pocket TTS voice open keeps one connection, and one thread, until it closes. The worker threads have a test suite that needs nothing but Python: `python host\test_pockettts_workers.py`.
+
 ### Speech on slower machines
 
 Windows plays each piece of audio the moment the engine hands it over, so a PC that generates speech more slowly than it plays it will run the sound device dry part-way through a sentence and the speech breaks up. Three things keep that from happening:

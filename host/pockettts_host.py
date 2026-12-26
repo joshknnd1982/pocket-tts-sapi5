@@ -33,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pockettts_models as catalog  # noqa: E402
 from pockettts_text import speakable  # noqa: E402
+from pockettts_workers import TorchWorker  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Locations
@@ -71,7 +72,7 @@ PORT_FILE = _local_dir() / "host.port"
 LOG_FILE = _local_dir() / "host.log"
 
 # Kept in step with CMakeLists.txt and installer/pockettts.iss.
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 
 # How a voice's embedding is made from its audio sample. 1: pocket-tts 3.0.2.
 # 2: pocket-tts 4.x, which ends the sample on a short pause first, so the
@@ -445,6 +446,13 @@ class Engine:
         self.state_cache = {}              # voice name -> (model id, state)
         self.state_cache_order = []
         self.load_errors = {}              # model id -> why it did not load
+        # Everything that runs torch runs on one of these, never on a thread
+        # that ends (see pockettts_workers). A job on `background` takes no
+        # locks, so whoever waits for it may hold any.
+        self.speech = TorchWorker("torch-speech")
+        self.generator = TorchWorker("torch-generator")
+        self.decoder = TorchWorker("torch-decoder")
+        self.background = TorchWorker("torch-background")
 
     # -- models -------------------------------------------------------------
 
@@ -468,7 +476,7 @@ class Engine:
                 self.model_order.remove(model_id)
                 self.model_order.append(model_id)
                 return model
-            model = self._load_model(model_id)
+            model = self.background.call(lambda: self._load_model(model_id))
             self.models[model_id] = model
             self.model_order.append(model_id)
             while len(self.model_order) > MAX_LOADED_MODELS:
@@ -600,10 +608,11 @@ class Engine:
             try:
                 model = self.model_for(model_id)
                 with self.gen_lock:
-                    state = model.get_state_for_audio_prompt(src,
-                                                             truncate=True)
+                    state = self.background.call(
+                        lambda: model.get_state_for_audio_prompt(
+                            src, truncate=True))
                 # Replaced in one step: the voice may be loaded to speak.
-                export_model_state(state, tmp)
+                self.background.call(lambda: export_model_state(state, tmp))
                 os.replace(tmp, dest)
             except Exception:   # noqa: BLE001
                 logger.exception("could not rebuild voice %r", name)
@@ -630,12 +639,9 @@ class Engine:
                 if not catalog.is_installed(MODELS_DIR, model_id):
                     continue
                 state, model = self.get_voice_state(name, voices)
-                produced = 0
                 t0 = time.monotonic()
-                with self.gen_lock:
-                    for pcm in self._stream_chunks(model, state, "Ready.",
-                                                   threading.Event()):
-                        produced += len(pcm)
+                produced = self.speech.call(
+                    lambda: self._warm_up_model(model, state))
                 audio_ms = produced / 2 / POCKETTTS_SAMPLE_RATE * 1000
                 if model_id == catalog.STANDARD_MODEL or SPEED.get() <= 0:
                     SPEED.update(audio_ms, (time.monotonic() - t0) * 1000)
@@ -643,6 +649,12 @@ class Engine:
                             audio_ms / max(1.0, (time.monotonic() - t0) * 1000))
         except Exception:
             logger.exception("warm-up failed (non-fatal)")
+
+    def _warm_up_model(self, model, state):
+        """Generate one word and return its size in bytes."""
+        with self.gen_lock:
+            return sum(len(pcm) for pcm in self._stream_chunks(
+                model, state, "Ready.", threading.Event()))
 
     def get_voice_state(self, name: str, voices: dict):
         """(voice state, model) for the voice `name`."""
@@ -657,7 +669,8 @@ class Engine:
         path = VOICES_DIR / props.get("file", name + ".safetensors")
         if not path.exists():
             raise FileNotFoundError(f"voice file missing: {path}")
-        state = model.get_state_for_audio_prompt(path)
+        state = self.background.call(
+            lambda: model.get_state_for_audio_prompt(path))
         self._cache_state(name, model_id, state)
         return state, model
 
@@ -876,8 +889,7 @@ class Engine:
                 onset.close()
                 out_q.put(("done", None))
 
-        decoder_thread = threading.Thread(target=decoder, daemon=True)
-        decoder_thread.start()
+        decoding = self.decoder.submit(decoder)
 
         def producer():
             try:
@@ -915,8 +927,7 @@ class Engine:
             finally:
                 latents_q.put(None)
 
-        producer_thread = threading.Thread(target=producer, daemon=True)
-        producer_thread.start()
+        producing = self.generator.submit(producer)
 
         try:
             while True:
@@ -928,12 +939,15 @@ class Engine:
                     break
                 else:
                     raise value
-        except GeneratorExit:
+        except BaseException:
+            # An error, or the caller has stopped listening: both threads are
+            # needed for the next request, so neither may work on for this
+            # one.
             cancel.set()
             raise
         finally:
-            producer_thread.join(timeout=10)
-            decoder_thread.join(timeout=10)
+            producing.wait(timeout=10)
+            decoding.wait(timeout=10)
 
     def speak(self, voice_name, text, cancel, emit, spell=False):
         """Generate `text` with `voice_name`, calling emit(pcm_bytes). With
@@ -941,6 +955,10 @@ class Engine:
         t0 = time.monotonic()
         voices = STORE.read()
         state, model = self.get_voice_state(voice_name, voices)
+        self.speech.call(lambda: self._speak(
+            voice_name, model, state, text, cancel, emit, spell, t0))
+
+    def _speak(self, voice_name, model, state, text, cancel, emit, spell, t0):
         emitted = 0
         emit_seconds = 0.0
         with self.gen_lock:
@@ -977,8 +995,9 @@ class Engine:
             raise RuntimeError(
                 "The installed model does not support voice cloning.")
         with self.gen_lock:
-            return model.get_state_for_audio_prompt(Path(audio_path),
-                                                    truncate=True)
+            return self.background.call(
+                lambda: model.get_state_for_audio_prompt(Path(audio_path),
+                                                         truncate=True))
 
     def clone(self, name, audio_path, gender, language, progress,
               model_id=None):
@@ -1001,7 +1020,8 @@ class Engine:
         progress("Saving the voice...")
         VOICES_DIR.mkdir(parents=True, exist_ok=True)
         VOICES_SRC_DIR.mkdir(parents=True, exist_ok=True)
-        export_model_state(state, VOICES_DIR / f"{safe}.safetensors")
+        self.background.call(lambda: export_model_state(
+            state, VOICES_DIR / f"{safe}.safetensors"))
         src_copy = VOICES_SRC_DIR / (safe + src.suffix.lower())
         shutil.copy(src, src_copy)
         sha = _model_fingerprint(model_id).get("sha256", "")
@@ -1059,7 +1079,7 @@ class Engine:
                     if info.english else info.lcid)
         if copy_name:
             dest = VOICES_DIR / f"{target}.safetensors"
-            export_model_state(state, dest)
+            self.background.call(lambda: export_model_state(state, dest))
             src_copy = VOICES_SRC_DIR / (target + src.suffix.lower())
             shutil.copy(src, src_copy)
 
@@ -1077,7 +1097,7 @@ class Engine:
         else:
             dest = VOICES_DIR / props.get("file", name + ".safetensors")
             tmp = dest.with_name(dest.name + ".new")
-            export_model_state(state, tmp)
+            self.background.call(lambda: export_model_state(state, tmp))
             os.replace(tmp, dest)
 
             def mutate(voices):
@@ -1535,7 +1555,8 @@ class Engine:
                              "(this can take a minute)...")
                     from pocket_tts.models.model_state import export_model_state
                     state = self._embed(model_id, staged_source)
-                    export_model_state(state, staged_state)
+                    self.background.call(
+                        lambda: export_model_state(state, staged_state))
                     _validate_state_file(staged_state)
                     built_with = _model_fingerprint(model_id).get("sha256", "")
                     recipe = EMBEDDING_RECIPE
@@ -2101,6 +2122,8 @@ class Connection:
         self.cancel = threading.Event()
         cancel = self.cancel
 
+        # This thread waits and sends; torch runs on the engine's own threads
+        # (see pockettts_workers).
         def work():
             try:
                 # Clients from 1.3.1 only speak to a ready engine; older ones
@@ -2425,6 +2448,10 @@ class Server:
             except OSError:
                 break
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # No read timeout: a program keeps its one connection for as long
+            # as it has a voice loaded, however long it is silent, and Windows
+            # closes it when the program ends. Closing it from here would lose
+            # the first words the program speaks after a quiet spell.
             conn = Connection(sock, addr, self)
             threading.Thread(target=conn.run, daemon=True).start()
         logger.info("shutting down")
